@@ -5,117 +5,44 @@
 //! sets the latents in the state, cascades to their deterministic descendants, then sweeps back through the graph,
 //! building and dropping a tensor (or several) at every node every time. A [`CompiledModel`] plans that work once:
 //!
-//! - nodes that don't depend on the latents are read from the state as they are;
+//! - nodes that don't depend on the latents are read from the state as they are (and those computed from constants
+//!   alone are computed once);
 //! - the nodes that do are given registers, one `f64` per element, reused from one evaluation to the next.
-//!   Element-wise unary and binary ops, gathers along constant indices and the ops that only move elements
-//!   become one instruction per element. Every other op runs through its general rules on tensors made from the
-//!   registers;
-//! - each Gaussian or location-scale Student-t term is computed from the registers, element by element; every
-//!   other probabilistic node's term and gradient parts come from its distribution's general code.
+//!   Element-wise unary and binary ops, gathers along constant indices, the ops that only move elements and scans
+//!   of scalars are kernels over the registers. Every other op runs through its general rules on tensors made from
+//!   the registers;
+//! - the terms of the commonest families are computed from the registers too; every other probabilistic node's term
+//!   and gradient parts come from its distribution's general code.
 //!
 //! The results are exactly the general path's: the same element functions and derivatives, the log probability
 //! summed in the same order, and each node's cotangent accumulated in the same order, including the reverse
 //! sweep's rules for which nodes are visited and for masked-out nonfinite values.
 
-use crate::autodiff::{
-    binary_derivatives_scalar, is_differentiable, masked_out, scalar_vjp, unary_derivative_scalar,
-    vjp,
-};
+mod kernel;
+mod terms;
+
+use crate::autodiff::{is_differentiable, masked_out, scalar_vjp, vjp};
 use crate::error::{GraphError, Result};
 use crate::graph::{Graph, NodeId};
 use crate::logprob::{
     LogProbGradient, Weights, scale_parts, sum_to_shape, term_and_parts, weight_of, weighted_term,
 };
 use crate::model::Model;
-use crate::op::eval::{binary_f64, eval, unary_f64};
-use crate::op::{BinaryOp, Op, UnaryOp};
+use crate::op::eval::eval;
+use crate::op::{BinaryOp, Op, ReduceOp, UnaryOp};
 use crate::state::State;
 use crate::value::{DType, Value};
 use keanu_tensor::DoubleTensor;
-
-/// No register.
-const NONE: usize = usize::MAX;
-
-/// Where a binary op's operand element comes from for each output element.
-#[derive(Clone, Debug)]
-enum Operand {
-    /// The parent has the output's shape: element k (registers from the offset).
-    Same(usize),
-    /// The parent is one element, broadcast (its register).
-    Scalar(usize),
-    /// Element `elements[k]` of the parent (registers from the offset).
-    Map(usize, Vec<usize>),
-}
-
-impl Operand {
-    #[inline]
-    fn register(&self, k: usize) -> usize {
-        match self {
-            Operand::Same(at) => at + k,
-            Operand::Scalar(at) => *at,
-            Operand::Map(at, elements) => at + elements[k],
-        }
-    }
-
-    #[inline]
-    fn element(&self, k: usize) -> usize {
-        match self {
-            Operand::Same(_) => k,
-            Operand::Scalar(_) => 0,
-            Operand::Map(_, elements) => elements[k],
-        }
-    }
-}
-
-/// How a compiled node computes its elements (into the registers from its offset).
-#[derive(Clone, Debug)]
-enum Kernel {
-    /// An element-wise unary op of a parent of the same shape (registers from `x`).
-    Unary { op: UnaryOp, x: usize },
-    Binary {
-        op: BinaryOp,
-        l: Operand,
-        r: Operand,
-    },
-    /// Element k is a copy of register `from[k]`, which is element `sources[k].1` of parent `sources[k].0`.
-    Copy {
-        from: Vec<usize>,
-        sources: Vec<(usize, usize)>,
-    },
-}
+use kernel::{Kernel, NONE, Operand, Parent};
+use terms::RegisterTerm;
 
 /// A probabilistic node's (or factor's) term of the log probability.
 #[derive(Clone, Debug)]
 enum Term {
     /// By its distribution's general code.
     General(NodeId),
-    /// An element-wise family computed from the registers: the value and the parameters (in order), broadcast to
-    /// the node's shape.
-    Registers {
-        node: NodeId,
-        family: Family,
-        x: Operand,
-        parameters: Vec<Operand>,
-    },
-}
-
-/// The families whose terms are computed from the registers.
-#[derive(Clone, Copy, Debug)]
-enum Family {
-    /// A Gaussian; `single_scale` if sigma is one element (whose logarithm the family takes once).
-    Gaussian { single_scale: bool },
-    /// A location-scale Student-t.
-    StudentT,
-}
-
-impl Family {
-    /// The number of parameters.
-    fn arity(self) -> usize {
-        match self {
-            Family::Gaussian { .. } => 2,
-            Family::StudentT => 3,
-        }
-    }
+    /// From the registers.
+    Registers(RegisterTerm),
 }
 
 /// A node that depends on the latents, computed in order.
@@ -144,12 +71,24 @@ pub struct CompiledModel<'m> {
     lens: Vec<usize>,
     /// Whether each node depends on the latents (the latents included).
     dynamic: Vec<bool>,
+    /// Whether each node takes a cotangent in the reverse pass, and from the terms: as the general path, not a
+    /// constant or a node that isn't f64 (or differentiable), nor one that doesn't depend on the latents.
+    wanted: Vec<bool>,
+    seeded: Vec<bool>,
+    /// Each latent's index (NONE for the other nodes).
+    latent_index: Vec<usize>,
+    /// The values of the nodes without one in the state that are computed from constants alone.
+    folded: Vec<Option<Value>>,
     items: Vec<Item>,
     kernels: Vec<Kernel>,
+    /// Each kernel's parents, for the reverse pass.
+    kernel_parents: Vec<Vec<Parent>>,
     terms: Vec<Term>,
-    /// The nodes that don't depend on the latents but are read by instructions, loaded into their registers at each
-    /// evaluation.
+    /// The nodes that don't depend on the latents but are read from registers, loaded into them at each evaluation
+    /// (constants are loaded once).
     loads: Vec<NodeId>,
+    /// The first register after the loaded nodes': from there on they belong to nodes that depend on the latents.
+    first_dynamic: usize,
     // working memory
     registers: Vec<f64>,
     adjoints: Vec<f64>,
@@ -158,6 +97,9 @@ pub struct CompiledModel<'m> {
     /// The values of the dependent nodes as tensors, made when general code needs them.
     values: Vec<Option<Value>>,
     scratch: Vec<f64>,
+    parts: Vec<f64>,
+    /// Each scan kernel's registers at every step, from the forward pass.
+    traces: Vec<Vec<f64>>,
     /// Each latent's derivative of its own term, in its registers, and whether it has one.
     direct: Vec<f64>,
     has_direct: Vec<bool>,
@@ -190,12 +132,23 @@ impl<'m> CompiledModel<'m> {
         }
         // as the cascade: deterministic, unobserved descendants (ids are a topological order); and, as the
         // general path computes a deterministic node without a value when it is needed, those too
+        // (once, here, if it is computed from constants alone)
+        let mut folded: Vec<Option<Value>> = vec![None; n];
         for id in graph.ids() {
             let node = &graph[id];
             if !dynamic[id.0] && !node.is_probabilistic() && !state.is_observed(id) {
-                dynamic[id.0] =
-                    node.parents.iter().any(|p| dynamic[p.0]) || state.value(id).is_none();
+                let missing = state.value(id).is_none();
+                dynamic[id.0] = node.parents.iter().any(|p| dynamic[p.0]);
+                if missing && !dynamic[id.0] {
+                    folded[id.0] = fold(graph, id, &folded);
+                    dynamic[id.0] = folded[id.0].is_none();
+                }
             }
+        }
+        let differentiable = |id: NodeId| dynamic[id.0] && is_differentiable(graph, id);
+        let mut latent_index = vec![NONE; n];
+        for (i, id) in latents.iter().enumerate() {
+            latent_index[id.0] = i;
         }
         let mut compiled = Self {
             model,
@@ -205,33 +158,39 @@ impl<'m> CompiledModel<'m> {
                 .ids()
                 .map(|id| graph[id].shape.iter().product())
                 .collect(),
+            wanted: graph.ids().map(differentiable).collect(),
+            seeded: graph
+                .ids()
+                .map(|id| {
+                    dynamic[id.0]
+                        && graph[id].dtype == DType::F64
+                        && !matches!(graph[id].op, Op::Constant(_))
+                })
+                .collect(),
+            latent_index,
             dynamic,
+            folded,
             items: Vec::new(),
             kernels: Vec::new(),
+            kernel_parents: Vec::new(),
             terms: Vec::new(),
             loads: Vec::new(),
+            first_dynamic: 0,
             registers: Vec::new(),
             adjoints: Vec::new(),
             touched: vec![false; n],
             values: vec![None; n],
             scratch: Vec::new(),
+            parts: Vec::new(),
+            traces: Vec::new(),
             direct: Vec::new(),
             has_direct: vec![false; latents.len()],
             gradient: Vec::new(),
             has_gradient: vec![false; latents.len()],
         };
-        let mut registers = 0usize;
-        let mut give = |offsets: &mut Vec<usize>, id: NodeId, len: usize| {
-            if offsets[id.0] == NONE {
-                offsets[id.0] = registers;
-                registers += len;
-            }
-        };
-        for id in graph.ids() {
-            if compiled.dynamic[id.0] && graph[id].dtype == DType::F64 {
-                give(&mut compiled.offsets, id, compiled.lens[id.0]);
-            }
-        }
+        // the kernels and terms, and which of the nodes that don't depend on the latents they read
+        let mut read = vec![false; n];
+        let mut temporaries = vec![0; n];
         for id in graph.ids() {
             let node = &graph[id];
             if !compiled.dynamic[id.0] || node.is_probabilistic() {
@@ -239,15 +198,10 @@ impl<'m> CompiledModel<'m> {
             }
             match compiled.compile_node(graph, id) {
                 Some(kernel) => {
-                    // the parents read by instructions need registers
                     for &p in &node.parents {
-                        if graph[p].dtype == DType::F64 && !compiled.dynamic[p.0] {
-                            if compiled.offsets[p.0] == NONE {
-                                compiled.loads.push(p);
-                            }
-                            give(&mut compiled.offsets, p, compiled.lens[p.0]);
-                        }
+                        read[p.0] |= graph[p].dtype == DType::F64;
                     }
+                    temporaries[id.0] = kernel.temporaries(compiled.lens[id.0]);
                     compiled.kernels.push(kernel);
                     compiled.items.push(Item::Compiled {
                         node: id,
@@ -258,26 +212,52 @@ impl<'m> CompiledModel<'m> {
             }
         }
         for &node in model.probabilistic_joint() {
-            let term = compiled.compile_term(graph, node);
-            if let Term::Registers { .. } = term {
-                // the value and parameters are read from registers
-                for p in std::iter::once(node).chain(graph[node].parents.iter().copied()) {
-                    if !compiled.dynamic[p.0] {
-                        if compiled.offsets[p.0] == NONE {
-                            compiled.loads.push(p);
-                        }
-                        give(&mut compiled.offsets, p, compiled.lens[p.0]);
+            let term = match RegisterTerm::compile(graph, node, &compiled.dynamic) {
+                Some(term) => {
+                    for p in std::iter::once(node).chain(graph[node].parents.iter().copied()) {
+                        read[p.0] |= graph[p].dtype == DType::F64;
                     }
+                    Term::Registers(term)
                 }
-            }
+                None => Term::General(node),
+            };
             compiled.terms.push(term);
         }
-        // the operands' registers are known now
+        // the registers: the nodes that don't depend on the latents, then those that do, each after its parents
+        // and any temporaries of its kernel
+        let mut registers = 0;
+        for id in graph.ids() {
+            if read[id.0] && !compiled.dynamic[id.0] {
+                compiled.offsets[id.0] = registers;
+                registers += compiled.lens[id.0];
+                if constant(graph, id, &compiled.folded).is_none() {
+                    compiled.loads.push(id);
+                }
+            }
+        }
+        compiled.first_dynamic = registers;
+        for id in graph.ids() {
+            if compiled.dynamic[id.0] && graph[id].dtype == DType::F64 {
+                compiled.offsets[id.0] = registers + temporaries[id.0];
+                registers += temporaries[id.0] + compiled.lens[id.0];
+            }
+        }
         compiled.resolve_registers(graph);
+        compiled.plan_reverse(graph);
+        compiled.traces = vec![Vec::new(); compiled.kernels.len()];
         compiled.registers = vec![0.0; registers];
         compiled.adjoints = vec![0.0; registers];
         compiled.direct = vec![0.0; registers];
         compiled.gradient = vec![0.0; registers];
+        for id in graph.ids() {
+            let at = compiled.offsets[id.0];
+            if at == NONE || compiled.dynamic[id.0] {
+                continue;
+            }
+            if let Some(Value::F64(t)) = constant(graph, id, &compiled.folded) {
+                compiled.registers[at..at + t.len()].copy_from_slice(t.as_slice());
+            }
+        }
         Some(compiled)
     }
 
@@ -294,26 +274,7 @@ impl<'m> CompiledModel<'m> {
             return None;
         }
         let parents = &node.parents;
-        // which element of a parent each output element reads, broadcasting
-        let operand = |p: NodeId| -> Option<Operand> {
-            if graph[p].shape() == node.shape() {
-                return Some(Operand::Same(NONE));
-            }
-            if self.lens[p.0] == 1 {
-                return Some(Operand::Scalar(NONE));
-            }
-            let positions = DoubleTensor::new(
-                graph[p].shape(),
-                (0..self.lens[p.0]).map(|i| i as f64).collect(),
-            )
-            .ok()?
-            .broadcast_to(node.shape())
-            .ok()?;
-            Some(Operand::Map(
-                NONE,
-                positions.as_slice().iter().map(|&e| e as usize).collect(),
-            ))
-        };
+        let operand = |p: NodeId| Operand::new(graph[p].shape(), node.shape());
         let f64_parent = |p: NodeId| graph[p].dtype == DType::F64;
         Some(match &node.op {
             Op::Unary(op) => {
@@ -367,6 +328,26 @@ impl<'m> CompiledModel<'m> {
                 .ok()?;
                 copies(&moved, node.shape(), &[0])?
             }
+            // over dimensions of one element: nothing is summed
+            Op::Reduce {
+                kind: ReduceOp::Sum,
+                ..
+            } if parents.len() == 1
+                && f64_parent(parents[0])
+                && self.lens[parents[0].0] == self.lens[id.0]
+                && self.lens[id.0] > 0 =>
+            {
+                Kernel::Identity { x: NONE }
+            }
+            Op::Scan(body) => {
+                if !parents.iter().all(|&p| f64_parent(p)) {
+                    return None;
+                }
+                Kernel::Scan {
+                    program: body.program()?,
+                    parents: vec![NONE; parents.len()],
+                }
+            }
             Op::Proxy
             | Op::Take(_)
             | Op::Stack(_)
@@ -406,85 +387,12 @@ impl<'m> CompiledModel<'m> {
         })
     }
 
-    /// How a probabilistic node's term is computed: from the registers for a Gaussian or Student-t whose value and
-    /// parameters are f64 and broadcast to the node's shape, else by its distribution's general code.
-    fn compile_term(&self, graph: &Graph, node: NodeId) -> Term {
-        let general = Term::General(node);
-        let n = &graph[node];
-        let Op::Distribution(distribution) = &n.op else {
-            return general;
-        };
-        let family = match distribution.kind {
-            crate::op::DistributionKind::Gaussian => Family::Gaussian {
-                single_scale: n.parents.len() == 2 && self.lens[n.parents[1].0] == 1,
-            },
-            crate::op::DistributionKind::LocationScaleStudentT => Family::StudentT,
-            _ => return general,
-        };
-        if n.dtype != DType::F64
-            || n.parents.len() != family.arity()
-            || !n.parents.iter().all(|&p| graph[p].dtype == DType::F64)
-        {
-            return general;
-        }
-        let operand = |p: NodeId| -> Option<Operand> {
-            let shape = graph[p].shape();
-            if shape == n.shape() {
-                return Some(Operand::Same(NONE));
-            }
-            if self.lens[p.0] == 1 {
-                return Some(Operand::Scalar(NONE));
-            }
-            // the broadcast shape must be the node's
-            if keanu_tensor::broadcast_shape(shape, n.shape())
-                .ok()?
-                .as_slice()
-                != n.shape()
-            {
-                return None;
-            }
-            let positions =
-                DoubleTensor::new(shape, (0..self.lens[p.0]).map(|i| i as f64).collect())
-                    .ok()?
-                    .broadcast_to(n.shape())
-                    .ok()?;
-            Some(Operand::Map(
-                NONE,
-                positions.as_slice().iter().map(|&e| e as usize).collect(),
-            ))
-        };
-        let Some(parameters) = n.parents.iter().map(|&p| operand(p)).collect() else {
-            return general;
-        };
-        Term::Registers {
-            node,
-            family,
-            x: Operand::Same(NONE),
-            parameters,
-        }
-    }
-
     /// Fills in every kernel's (and register term's) operand registers from its parents' offsets.
     fn resolve_registers(&mut self, graph: &Graph) {
+        let offsets = &self.offsets;
         for term in &mut self.terms {
-            if let Term::Registers {
-                node,
-                x,
-                parameters,
-                ..
-            } = term
-            {
-                let parents = &graph[*node].parents;
-                let operands = std::iter::once(x).chain(parameters.iter_mut());
-                for (operand, p) in
-                    operands.zip(std::iter::once(*node).chain(parents.iter().copied()))
-                {
-                    match operand {
-                        Operand::Same(at) | Operand::Scalar(at) | Operand::Map(at, _) => {
-                            *at = self.offsets[p.0];
-                        }
-                    }
-                }
+            if let Term::Registers(term) = term {
+                term.resolve(graph, offsets);
             }
         }
         for item in &self.items {
@@ -492,22 +400,50 @@ impl<'m> CompiledModel<'m> {
                 continue;
             };
             let parents = &graph[*node].parents;
-            let offsets = &self.offsets;
-            let resolve = |operand: &mut Operand, p: NodeId| match operand {
-                Operand::Same(at) | Operand::Scalar(at) | Operand::Map(at, _) => *at = offsets[p.0],
-            };
             match &mut self.kernels[*kernel] {
-                Kernel::Unary { x, .. } => *x = offsets[parents[0].0],
+                Kernel::Unary { x, .. } | Kernel::Identity { x } => *x = offsets[parents[0].0],
                 Kernel::Binary { l, r, .. } => {
-                    resolve(l, parents[0]);
-                    resolve(r, parents[1]);
+                    let mut temporary = offsets[node.0];
+                    for (operand, p) in [(l, parents[0]), (r, parents[1])] {
+                        operand.resolve(offsets[p.0]);
+                        if let Operand::Broadcast(b) = operand {
+                            temporary -= self.lens[node.0];
+                            b.temporary = temporary;
+                        }
+                    }
                 }
                 Kernel::Copy { from, sources } => {
                     for (f, &(parent, element)) in from.iter_mut().zip(sources.iter()) {
                         *f = offsets[parents[parent].0] + element;
                     }
                 }
+                Kernel::Scan { parents: at, .. } => {
+                    for (at, p) in at.iter_mut().zip(parents) {
+                        *at = offsets[p.0];
+                    }
+                }
             }
+        }
+    }
+
+    /// Plans which of each kernel's parents take a cotangent from it.
+    fn plan_reverse(&mut self, graph: &Graph) {
+        for item in &self.items {
+            let Item::Compiled { node, kernel } = item else {
+                continue;
+            };
+            let reaches = |j: usize| match &self.kernels[*kernel] {
+                Kernel::Scan { program, .. } => self.lens[node.0] > 0 && program.reaches(j),
+                _ => true,
+            };
+            let parents = graph[*node].parents.iter().enumerate();
+            let parents = parents.map(|(j, p)| Parent {
+                at: self.offsets[p.0],
+                len: self.lens[p.0],
+                wanted: self.wanted[p.0] && self.offsets[p.0] != NONE && reaches(j),
+                touched: false,
+            });
+            self.kernel_parents.push(parents.collect());
         }
     }
 
@@ -609,12 +545,11 @@ impl<'m> CompiledModel<'m> {
             match self.items[i].clone() {
                 Item::Compiled { node, kernel } => {
                     let (out, len) = (self.offsets[node.0], self.lens[node.0]);
-                    forward(
-                        &self.kernels[kernel],
+                    self.kernels[kernel].forward(
                         &mut self.registers,
                         out,
                         len,
-                        &mut self.scratch,
+                        &mut self.traces[kernel],
                     );
                 }
                 Item::General { node } => {
@@ -640,14 +575,14 @@ impl<'m> CompiledModel<'m> {
         }
 
         // the terms, in order, with their gradient parts seeded into the cotangents
-        self.adjoints.fill(0.0);
+        self.adjoints[self.first_dynamic..].fill(0.0);
         self.touched.fill(false);
         let mut log_prob = 0.0;
         self.has_direct.fill(false);
         for t in 0..self.terms.len() {
             let term = match &self.terms[t] {
                 Term::General(node) => self.general_term(graph, state, weights, *node)?,
-                Term::Registers { .. } => self.register_term(graph, weights, t),
+                Term::Registers(_) => self.register_term(graph, state, weights, t)?,
             };
             match term {
                 Some(term) => log_prob += term,
@@ -714,15 +649,15 @@ impl<'m> CompiledModel<'m> {
             return Ok(Some(weighted_term(w, term)));
         };
         let (value_gradient, parameters) = scale_parts(parts, w);
-        if let (Some(i), Some(dx)) = (self.latents.iter().position(|&l| l == node), value_gradient)
-        {
+        let i = self.latent_index[node.0];
+        if let Some(dx) = value_gradient.filter(|_| i != NONE) {
             let at = self.offsets[node.0];
             self.direct[at..at + dx.len()].copy_from_slice(dx.as_slice());
             self.has_direct[i] = true;
         }
         for (&parent, dp) in graph[node].parents.iter().zip(parameters) {
             let Some(dp) = dp else { continue };
-            if !self.seeds_into(graph, parent) {
+            if !self.seeded[parent.0] {
                 continue;
             }
             let seed = sum_to_shape(dp, graph[parent].shape())?;
@@ -731,229 +666,93 @@ impl<'m> CompiledModel<'m> {
         Ok(Some(weighted_term(w, term)))
     }
 
-    /// Whether a parameter's gradient part is seeded into its cotangent: as the general path, not for a constant or
-    /// a non-f64 parent, and (as it can't lead to a latent) not for one that doesn't depend on the latents.
-    fn seeds_into(&self, graph: &Graph, parent: NodeId) -> bool {
-        let p = &graph[parent];
-        p.dtype == DType::F64 && !matches!(p.op, Op::Constant(_)) && self.dynamic[parent.0]
-    }
-
-    /// A term from the registers, exactly as the family's code computes it element by element: the weighted value
-    /// (None if impossible), with the gradient parts seeded.
-    fn register_term(&mut self, graph: &Graph, weights: Weights<'_>, t: usize) -> Option<f64> {
-        // taken out while its operands are read, and put back
-        let term = std::mem::replace(&mut self.terms[t], Term::General(NodeId(0)));
-        let Term::Registers {
-            node,
-            family,
-            x,
-            parameters,
-        } = &term
-        else {
+    /// A term from the registers: the weighted value (None if impossible), with the gradient parts seeded.
+    fn register_term(
+        &mut self,
+        graph: &Graph,
+        state: &State,
+        weights: Weights<'_>,
+        t: usize,
+    ) -> Result<Option<f64>> {
+        let Term::Registers(term) = &self.terms[t] else {
             unreachable!("a register term")
         };
-        let (node, family) = (*node, *family);
-        let len = self.lens[node.0];
-        let registers = &self.registers;
-        // the per-element parts with respect to x and each parameter, one after another
-        let mut parts = std::mem::take(&mut self.scratch);
-        parts.clear();
-        parts.resize((1 + parameters.len()) * len, 0.0);
-        let mut total = 0.0;
-        match family {
-            Family::Gaussian { single_scale } => {
-                let [mu, sigma] = &parameters[..] else {
-                    unreachable!("a Gaussian's parameters")
-                };
-                let ln_single = single_scale.then(|| registers[sigma.register(0)].ln());
-                for k in 0..len {
-                    let (xv, m, s) = (
-                        registers[x.register(k)],
-                        registers[mu.register(k)],
-                        registers[sigma.register(k)],
-                    );
-                    let ln_s = ln_single.unwrap_or_else(|| s.ln());
-                    let (lp, [dx, dm, ds]) =
-                        keanu_distributions::Gaussian::element_log_prob_and_gradient(
-                            xv, m, s, ln_s,
-                        );
-                    total += lp;
-                    parts[k] = dx;
-                    parts[len + k] = dm;
-                    parts[2 * len + k] = ds;
-                }
-            }
-            Family::StudentT => {
-                let [nu, mu, sigma] = &parameters[..] else {
-                    unreachable!("a Student-t's parameters")
-                };
-                use keanu_distributions::LocationScaleStudentT as T;
-                // with one nu and one sigma, the parts that depend only on them are computed once
-                let common =
-                    matches!((nu, sigma), (Operand::Scalar(_), Operand::Scalar(_))).then(|| {
-                        T::element_common(registers[nu.register(0)], registers[sigma.register(0)])
-                    });
-                for k in 0..len {
-                    let (xv, m) = (registers[x.register(k)], registers[mu.register(k)]);
-                    let (lp, [dx, dn, dm, ds]) = match &common {
-                        Some(common) => T::element_log_prob_and_gradient_with(xv, m, common),
-                        None => T::element_log_prob_and_gradient(
-                            xv,
-                            registers[nu.register(k)],
-                            m,
-                            registers[sigma.register(k)],
-                        ),
-                    };
-                    total += lp;
-                    parts[k] = dx;
-                    parts[len + k] = dn;
-                    parts[2 * len + k] = dm;
-                    parts[3 * len + k] = ds;
-                }
-            }
-        }
-        if !total.is_finite() {
-            self.scratch = parts;
-            self.terms[t] = term;
-            return None;
-        }
+        let node = term.node;
+        let latent = self.latent_index[node.0];
+        let parents = &graph[node].parents;
         let w = weight_of(weights, node);
-        if w != 1.0 {
-            for p in parts.iter_mut() {
-                *p *= w;
-            }
+        let total = term.evaluate(
+            &self.registers,
+            state,
+            (self.offsets[node.0], self.lens[node.0]),
+            latent != NONE,
+            |j| self.seeded[parents[j].0],
+            w,
+            &mut self.parts,
+        )?;
+        if !total.is_finite() {
+            return Ok(None);
         }
-        if let Some(i) = self.latents.iter().position(|&l| l == node) {
+        let mut direct = None;
+        if latent != NONE {
             let at = self.offsets[node.0];
-            self.direct[at..at + len].copy_from_slice(&parts[..len]);
-            self.has_direct[i] = true;
+            direct = Some(&mut self.direct[at..at + self.lens[node.0]]);
+            self.has_direct[latent] = true;
         }
-        let mut seed = Vec::new();
-        for (j, (operand, &parent)) in parameters.iter().zip(&graph[node].parents).enumerate() {
-            if !self.seeds_into(graph, parent) {
-                continue;
-            }
-            let part = &parts[(j + 1) * len..(j + 2) * len];
-            match operand {
-                // the part has the parameter's shape: seeded as it is
-                Operand::Same(_) => self.accumulate(parent, part),
-                // summed in order from zero, as summing it to the parameter's shape does
-                operand => {
-                    seed.clear();
-                    seed.resize(self.lens[parent.0], 0.0);
-                    for (k, &c) in part.iter().enumerate() {
-                        seed[operand.element(k)] += c;
-                    }
-                    self.accumulate(parent, &seed);
+        let (adjoints, touched) = (&mut self.adjoints, &mut self.touched);
+        let (seeded, offsets, lens) = (&self.seeded, &self.offsets, &self.lens);
+        term.seed(
+            &self.parts,
+            lens[node.0],
+            direct,
+            &mut self.scratch,
+            |j, contribution| {
+                let p = parents[j];
+                if seeded[p.0] {
+                    let at = offsets[p.0];
+                    accumulate(
+                        &mut adjoints[at..at + lens[p.0]],
+                        &mut touched[p.0],
+                        contribution,
+                    );
                 }
-            }
-        }
-        self.scratch = parts;
-        self.terms[t] = term;
-        Some(weighted_term(w, total))
+            },
+        );
+        Ok(Some(weighted_term(w, total)))
     }
 
     /// Adds a contribution to a dependent f64 node's cotangent (or sets it, if it has none yet).
     fn accumulate(&mut self, node: NodeId, contribution: &[f64]) {
         let at = self.offsets[node.0];
-        let slot = &mut self.adjoints[at..at + contribution.len()];
-        if std::mem::replace(&mut self.touched[node.0], true) {
-            for (a, c) in slot.iter_mut().zip(contribution) {
-                *a += c;
-            }
-        } else {
-            slot.copy_from_slice(contribution);
-        }
+        accumulate(
+            &mut self.adjoints[at..at + contribution.len()],
+            &mut self.touched[node.0],
+            contribution,
+        );
     }
 
-    /// The reverse rule of a compiled node: as the general sweep, each parent's contribution is summed from zero
-    /// over the output elements in order and then added to the parent's cotangent.
+    /// The reverse rule of a compiled node.
     fn reverse_compiled(&mut self, graph: &Graph, node: NodeId, kernel: usize) {
         if !self.touched[node.0] {
             return;
         }
-        let parents = &graph[node].parents;
-        let (out, len) = (self.offsets[node.0], self.lens[node.0]);
-        // the contributions, parent by parent, in one scratch buffer
-        let mut starts = smallvec::SmallVec::<[usize; 4]>::new();
-        let mut total = 0;
-        for &p in parents {
-            starts.push(total);
-            total += self.lens[p.0];
+        let ids = &graph[node].parents;
+        let parents = &mut self.kernel_parents[kernel];
+        for (parent, p) in parents.iter_mut().zip(ids) {
+            parent.touched = self.touched[p.0];
         }
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.clear();
-        scratch.resize(total, 0.0);
-        let registers = &self.registers;
-        let g = &self.adjoints[out..out + len];
-        let y = &registers[out..out + len];
-        let masked = y.iter().any(|v| !v.is_finite()) && g.iter().all(|&g| g == 0.0);
-        if !masked {
-            match &self.kernels[kernel] {
-                Kernel::Unary { op, x } => {
-                    let x = &registers[*x..*x + len];
-                    let scratch = &mut scratch[..len];
-                    // one loop per op, with the derivative formed as the tensor rule forms it
-                    macro_rules! apply {
-                        ($d:expr) => {
-                            for k in 0..len {
-                                scratch[k] += g[k] * $d(x[k], y[k]);
-                            }
-                        };
-                    }
-                    match op {
-                        UnaryOp::Neg => apply!(|_, _| -1.0),
-                        UnaryOp::Exp => apply!(|_, y: f64| y),
-                        UnaryOp::Ln => apply!(|x: f64, _| 1.0 / x),
-                        UnaryOp::Ln1p => apply!(|x: f64, _| 1.0 / (1.0 + x)),
-                        UnaryOp::Sqrt => apply!(|_, y: f64| 0.5 / y),
-                        UnaryOp::Tanh => apply!(|_, y: f64| 1.0 - y * y),
-                        UnaryOp::Sigmoid => apply!(|_, y: f64| y * (1.0 - y)),
-                        UnaryOp::Reciprocal => apply!(|_, y: f64| -y * y),
-                        op => apply!(|x, y| unary_derivative_scalar(*op, x, y).unwrap_or(f64::NAN)),
-                    }
-                }
-                Kernel::Binary { op, l, r } => {
-                    let (left, right) = scratch.split_at_mut(starts[1]);
-                    match op {
-                        // the general rules pass the cotangent through (or negate it) rather than multiplying
-                        BinaryOp::Add => {
-                            reverse_binary(registers, g, y, l, r, left, right, |g, _, _, _| (g, g))
-                        }
-                        BinaryOp::Sub => {
-                            reverse_binary(registers, g, y, l, r, left, right, |g, _, _, _| (g, -g))
-                        }
-                        BinaryOp::Mul => {
-                            reverse_binary(registers, g, y, l, r, left, right, |g, l, r, _| {
-                                (g * r, g * l)
-                            });
-                        }
-                        BinaryOp::Div => {
-                            reverse_binary(registers, g, y, l, r, left, right, |g, l, r, _| {
-                                (g * (1.0 / r), g * (-l / (r * r)))
-                            })
-                        }
-                        op => reverse_binary(registers, g, y, l, r, left, right, |g, l, r, y| {
-                            let (dl, dr) = binary_derivatives_scalar(*op, l, r, y)
-                                .unwrap_or((f64::NAN, f64::NAN));
-                            (g * dl, g * dr)
-                        }),
-                    }
-                }
-                Kernel::Copy { sources, .. } => {
-                    for (k, &(parent, element)) in sources.iter().enumerate() {
-                        scratch[starts[parent] + element] += g[k];
-                    }
-                }
-            }
+        self.kernels[kernel].reverse(
+            &self.registers,
+            &mut self.adjoints,
+            self.offsets[node.0],
+            self.lens[node.0],
+            parents,
+            &self.traces[kernel],
+            &mut self.scratch,
+        );
+        for (parent, p) in parents.iter().zip(ids) {
+            self.touched[p.0] |= parent.wanted;
         }
-        for (j, &p) in parents.iter().enumerate() {
-            if self.dynamic[p.0] && self.offsets[p.0] != NONE && is_differentiable(graph, p) {
-                let range = starts[j]..starts[j] + self.lens[p.0];
-                self.accumulate(p, &scratch[range]);
-            }
-        }
-        self.scratch = scratch;
     }
 
     /// The reverse rule of a node computed by its general rules, as the general sweep applies it.
@@ -987,7 +786,7 @@ impl<'m> CompiledModel<'m> {
         };
         for (&p, c) in node_ref.parents.iter().zip(contributions) {
             let Some(c) = c else { continue };
-            if self.dynamic[p.0] && self.offsets[p.0] != NONE && is_differentiable(graph, p) {
+            if self.wanted[p.0] && self.offsets[p.0] != NONE {
                 self.accumulate(p, c.as_slice());
             }
         }
@@ -1021,7 +820,10 @@ impl<'m> CompiledModel<'m> {
                 GraphError::InvalidValue(format!("{} has no value", graph.describe(node)))
             })
         } else {
-            state.value(node).ok_or(GraphError::MissingValue(node))
+            self.folded[node.0]
+                .as_ref()
+                .or_else(|| state.value(node))
+                .ok_or(GraphError::MissingValue(node))
         }
     }
 
@@ -1057,164 +859,48 @@ fn copies(moved: &Value, shape: &[usize], first: &[usize]) -> Option<Kernel> {
             (parent, number - first[parent])
         })
         .collect();
+    if first.len() == 1 && sources.iter().enumerate().all(|(k, s)| s.1 == k) {
+        // the whole parent in order (a parent with more elements is read as a prefix)
+        return Some(Kernel::Identity { x: NONE });
+    }
     Some(Kernel::Copy {
         from: vec![NONE; sources.len()],
         sources,
     })
 }
 
-/// The reverse rule of a binary kernel: `contributions(g, l, r, y)` gives the two operands' contributions of one
-/// output element, which are summed into `left` and `right` (each parent's elements) in output order.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn reverse_binary(
-    registers: &[f64],
-    g: &[f64],
-    y: &[f64],
-    l: &Operand,
-    r: &Operand,
-    left: &mut [f64],
-    right: &mut [f64],
-    contributions: impl Fn(f64, f64, f64, f64) -> (f64, f64),
-) {
-    let len = g.len();
-    match (l, r) {
-        (Operand::Same(a), Operand::Same(b)) => {
-            let (lv, rv) = (&registers[*a..*a + len], &registers[*b..*b + len]);
-            let (left, right) = (&mut left[..len], &mut right[..len]);
-            for k in 0..len {
-                let (cl, cr) = contributions(g[k], lv[k], rv[k], y[k]);
-                left[k] += cl;
-                right[k] += cr;
-            }
-        }
-        (Operand::Same(a), Operand::Scalar(b)) => {
-            let (lv, rv) = (&registers[*a..*a + len], registers[*b]);
-            let left = &mut left[..len];
-            let mut total = right[0];
-            for k in 0..len {
-                let (cl, cr) = contributions(g[k], lv[k], rv, y[k]);
-                left[k] += cl;
-                total += cr;
-            }
-            right[0] = total;
-        }
-        (Operand::Scalar(a), Operand::Same(b)) => {
-            let (lv, rv) = (registers[*a], &registers[*b..*b + len]);
-            let right = &mut right[..len];
-            let mut total = left[0];
-            for k in 0..len {
-                let (cl, cr) = contributions(g[k], lv, rv[k], y[k]);
-                total += cl;
-                right[k] += cr;
-            }
-            left[0] = total;
-        }
-        _ => {
-            for k in 0..len {
-                let (cl, cr) = contributions(
-                    g[k],
-                    registers[l.register(k)],
-                    registers[r.register(k)],
-                    y[k],
-                );
-                left[l.element(k)] += cl;
-                right[r.element(k)] += cr;
-            }
-        }
+/// Adds a contribution to a cotangent (or sets it, if it has none yet).
+fn accumulate(slot: &mut [f64], touched: &mut bool, contribution: &[f64]) {
+    if std::mem::replace(touched, true) {
+        kernel::add(slot, contribution);
+    } else {
+        slot.copy_from_slice(contribution);
     }
 }
 
-/// Runs a kernel, writing the `len` registers from `out`. The results are formed in `buffer` (reading the
-/// operands as slices, which lets the loops vectorise) and then copied into place.
-fn forward(kernel: &Kernel, registers: &mut [f64], out: usize, len: usize, buffer: &mut Vec<f64>) {
-    buffer.clear();
-    buffer.resize(len, 0.0);
-    let result = &mut buffer[..len];
-    let input = &*registers;
-    match kernel {
-        Kernel::Unary { op, x } => {
-            let x = &input[*x..*x + len];
-            // one loop per op, so that each is inlined (and vectorised where it can be)
-            macro_rules! apply {
-                ($f:expr) => {
-                    for (r, &x) in result.iter_mut().zip(x) {
-                        *r = $f(x);
-                    }
-                };
-            }
-            use keanu_tensor::special;
-            match op {
-                UnaryOp::Neg => apply!(|x: f64| -x),
-                UnaryOp::Abs => apply!(f64::abs),
-                UnaryOp::Reciprocal => apply!(|x: f64| 1.0 / x),
-                UnaryOp::Exp => apply!(f64::exp),
-                UnaryOp::ExpM1 => apply!(f64::exp_m1),
-                UnaryOp::Ln => apply!(f64::ln),
-                UnaryOp::Ln1p => apply!(f64::ln_1p),
-                UnaryOp::Sqrt => apply!(f64::sqrt),
-                UnaryOp::Sin => apply!(f64::sin),
-                UnaryOp::Cos => apply!(f64::cos),
-                UnaryOp::Tanh => apply!(f64::tanh),
-                UnaryOp::Sigmoid => apply!(|x: f64| 1.0 / (1.0 + (-x).exp())),
-                UnaryOp::LnGamma => apply!(special::ln_gamma),
-                UnaryOp::Softplus => apply!(special::softplus),
-                UnaryOp::Logit => apply!(special::logit),
-                UnaryOp::Log1mExp => apply!(special::log1mexp),
-                op => apply!(|x| unary(*op, x)),
-            }
-        }
-        Kernel::Binary { op, l, r } => match op {
-            BinaryOp::Add => binary_kernel(input, l, r, result, |a, b| a + b),
-            BinaryOp::Sub => binary_kernel(input, l, r, result, |a, b| a - b),
-            BinaryOp::Mul => binary_kernel(input, l, r, result, |a, b| a * b),
-            BinaryOp::Div => binary_kernel(input, l, r, result, |a, b| a / b),
-            BinaryOp::Pow => binary_kernel(input, l, r, result, f64::powf),
-            op => binary_kernel(input, l, r, result, |a, b| binary(*op, a, b)),
-        },
-        Kernel::Copy { from, .. } => {
-            for (r, &f) in result.iter_mut().zip(from) {
-                *r = input[f];
-            }
-        }
+/// The value of a constant node, or of one computed from constants (in `folded`).
+fn constant<'a>(graph: &'a Graph, id: NodeId, folded: &'a [Option<Value>]) -> Option<&'a Value> {
+    match &graph[id].op {
+        Op::Constant(value) => Some(value),
+        _ => folded[id.0].as_ref(),
     }
-    registers[out..out + len].copy_from_slice(result);
 }
 
-/// A binary kernel's results, by the element function `f`.
-#[inline(always)]
-fn binary_kernel(
-    input: &[f64],
-    l: &Operand,
-    r: &Operand,
-    result: &mut [f64],
-    f: impl Fn(f64, f64) -> f64,
-) {
-    let len = result.len();
-    match (l, r) {
-        (Operand::Same(a), Operand::Same(b)) => {
-            let (a, b) = (&input[*a..*a + len], &input[*b..*b + len]);
-            for k in 0..len {
-                result[k] = f(a[k], b[k]);
-            }
-        }
-        (Operand::Same(a), Operand::Scalar(b)) => {
-            let (a, b) = (&input[*a..*a + len], input[*b]);
-            for k in 0..len {
-                result[k] = f(a[k], b);
-            }
-        }
-        (Operand::Scalar(a), Operand::Same(b)) => {
-            let (a, b) = (input[*a], &input[*b..*b + len]);
-            for k in 0..len {
-                result[k] = f(a, b[k]);
-            }
-        }
-        _ => {
-            for k in 0..len {
-                result[k] = f(input[l.register(k)], input[r.register(k)]);
-            }
-        }
+/// The value of a deterministic node whose parents are constants or computed from constants; None if it has other
+/// parents, or none, or can't be computed.
+fn fold(graph: &Graph, id: NodeId, folded: &[Option<Value>]) -> Option<Value> {
+    let node = &graph[id];
+    if node.parents.is_empty() || node.is_factor() {
+        return None;
+    }
+    let parents = node
+        .parents
+        .iter()
+        .map(|&p| constant(graph, p, folded))
+        .collect::<Option<Vec<_>>>()?;
+    match &node.op {
+        Op::Proxy => Some(parents[0].clone()),
+        op => eval(op, &parents).ok(),
     }
 }
 
@@ -1225,29 +911,6 @@ fn static_f64(state: &State, id: NodeId) -> Result<&DoubleTensor> {
         .ok_or(GraphError::MissingValue(id))?
         .as_f64()
         .ok_or_else(|| GraphError::InvalidValue(format!("node {id:?} is not f64")))
-}
-
-fn unary(op: UnaryOp, x: f64) -> f64 {
-    match op {
-        UnaryOp::Neg => -x,
-        UnaryOp::Exp => x.exp(),
-        UnaryOp::Ln => x.ln(),
-        UnaryOp::Sqrt => x.sqrt(),
-        _ => unary_f64(op, &DoubleTensor::scalar(x)).as_slice()[0],
-    }
-}
-
-fn binary(op: BinaryOp, l: f64, r: f64) -> f64 {
-    match op {
-        BinaryOp::Add => l + r,
-        BinaryOp::Sub => l - r,
-        BinaryOp::Mul => l * r,
-        BinaryOp::Div => l / r,
-        _ => binary_f64(op, &DoubleTensor::scalar(l), &DoubleTensor::scalar(r))
-            .ok()
-            .flatten()
-            .map_or(f64::NAN, |t| t.as_slice()[0]),
-    }
 }
 
 /// The gradient as a [`LogProbGradient`], for the parameterisation's pull back.

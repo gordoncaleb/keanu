@@ -2,8 +2,9 @@
 //! (`Parameterisation::log_prob_and_gradient_compiled` against `Parameterisation::log_prob_and_gradient`).
 
 use keanu_distributions::KeanuRng;
-use keanu_graph::{Graph, GraphBuilder, Model, NodeId, Parameterisation, Space, State};
-use keanu_tensor::{DoubleTensor, IntTensor};
+use keanu_graph::op::DistributionKind;
+use keanu_graph::{DoubleVar, Graph, GraphBuilder, Model, NodeId, Parameterisation, Space, State};
+use keanu_tensor::{BoolTensor, DoubleTensor, IntTensor};
 use std::sync::Arc;
 
 /// A model with nodes of many distributions and deterministic ops of every kind the compiled program handles:
@@ -166,4 +167,252 @@ fn an_impossible_point_is_impossible_on_both_paths() {
         .unwrap();
     assert_eq!(lp, f64::NEG_INFINITY);
     assert!(g.is_none());
+}
+
+/// The paths agree at points around the state's.
+fn check(b: GraphBuilder, seed: u64, label: &str) {
+    let (graph, mut state) = b.build().unwrap();
+    let all: Vec<_> = graph.ids().collect();
+    state
+        .lazy_eval(&graph, &all, &mut KeanuRng::seed_from_u64(seed))
+        .unwrap();
+    let graph = Arc::new(graph);
+    let model = Model::new(graph, &state).unwrap();
+    for space in [Space::Unconstrained, Space::Constrained] {
+        let param = Parameterisation::with_space(&model, &state, space).unwrap();
+        assert_identical(&param, &state, &format!("{label}, seed {seed}, {space:?}"));
+        // every term weighted
+        let weights: Vec<_> = model
+            .graph()
+            .ids()
+            .filter(|&id| model.graph()[id].is_probabilistic())
+            .enumerate()
+            .map(|(i, id)| (id, 0.3 + 0.7 * i as f64))
+            .collect();
+        let param = param.with_weights(weights).unwrap();
+        assert_identical(&param, &state, &format!("{label}, weighted, seed {seed}"));
+    }
+}
+
+#[test]
+fn a_bernoulli_logit_term_matches_for_any_logit() {
+    for seed in 0..5 {
+        let b = GraphBuilder::new();
+        let a = b.gaussian_with_shape(&[6], 0.0, 1.0);
+        let scale = b.log_normal(0.0, 1.0);
+        // from far below 0 to far above, through 0 itself
+        let stretch = b.constant(DoubleTensor::vector(vec![
+            -900.0, -30.0, 0.0, 1.0, 40.0, 900.0,
+        ]));
+        let y = b.bernoulli_logit(a * scale * stretch);
+        b.observe(
+            y,
+            BoolTensor::vector(vec![true, false, true, false, true, false]),
+        );
+        // one logit broadcast to a vector, and a row of logits to a matrix
+        let shared = b.bernoulli_logit_with_shape(&[3], scale);
+        b.observe(shared, BoolTensor::vector(vec![true, false, true]));
+        let rows = b.bernoulli_logit_with_shape(&[2, 6], a);
+        b.observe(
+            rows,
+            BoolTensor::new(&[2, 6], (0..12).map(|i| i % 3 == 0).collect()).unwrap(),
+        );
+        check(b, seed, "bernoulli logit");
+    }
+}
+
+#[test]
+fn a_gaussian_mixture_term_matches() {
+    for seed in 0..5 {
+        for weights in [vec![0.2, 0.5, 0.3], vec![0.0, 0.4, 0.6]] {
+            let b = GraphBuilder::new();
+            let means = b.gaussian_with_shape(&[3], 0.0, 3.0);
+            let sigmas = b.half_gaussian_with_shape(&[3], 2.0);
+            // latent weights, and fixed ones (one of them 0)
+            let w = b.dirichlet(DoubleTensor::vector(vec![2.0, 1.0, 3.0]));
+            let fixed = b.constant(DoubleTensor::vector(weights));
+            for weights in [w, fixed] {
+                let y: DoubleVar = b.mixture_with_shape(
+                    &[2, 3],
+                    DistributionKind::Gaussian,
+                    &[means.id(), sigmas.id()],
+                    weights,
+                );
+                b.observe(
+                    y,
+                    DoubleTensor::new(&[2, 3], vec![0.1, -4.0, 2.0, 60.0, 0.0, -1.5]).unwrap(),
+                );
+            }
+            // a latent mixture value, and a shared scale (which the general code computes)
+            let _latent: DoubleVar = b.mixture_with_shape(
+                &[4],
+                DistributionKind::Gaussian,
+                &[means.id(), sigmas.id()],
+                w,
+            );
+            let shared = b.half_gaussian(1.0);
+            let _general: DoubleVar = b.mixture_with_shape(
+                &[2],
+                DistributionKind::Gaussian,
+                &[means.id(), shared.id()],
+                w,
+            );
+            check(b, seed, "mixture");
+        }
+    }
+}
+
+#[test]
+fn scans_match() {
+    for seed in 0..5 {
+        let b = GraphBuilder::new();
+        let first = b.gaussian(0.0, 1.0);
+        let phi = b.beta(3.0, 2.0);
+        let sigma = b.half_gaussian(1.0);
+        let eps = b.gaussian_with_shape(&[7], 0.0, 1.0);
+        let data = b.constant(DoubleTensor::vector(
+            (0..7).map(|i| (i as f64).cos()).collect(),
+        ));
+        // constants, per-step inputs (latent and not), one parent used twice, and non-linear ops
+        let h = b.scan(first, &[eps * sigma, data], &[phi, phi], |_, h, x, c| {
+            c[0] * h + x[0] + (x[1] * c[1]).tanh() * (h * h + 1.0).ln() - (x[0] - h) * 0.1
+        });
+        let y = b.gaussian_with_shape(&[7], h, (h * 0.1).exp());
+        b.observe(y, DoubleTensor::vector(vec![0.3; 7]));
+        // a body that doesn't use its carry, and one whose output is its input
+        let ignores = b.scan(first, &[eps], &[sigma], |_, _, x, c| x[0] / c[0]);
+        let copies = b.scan(sigma, &[eps], &[], |_, _, x, _| x[0]);
+        let guarded = b.scan(first, &[data], &[phi], |_, h, x, c| {
+            h * 0.5 + c[0] / (x[0] + 2.0)
+        });
+        // one step is infinite, and not selected
+        let zeros = b.constant(DoubleTensor::vector(vec![
+            1.0, 2.0, 0.0, 1.0, -1.0, 3.0, 1.0,
+        ]));
+        let infinite = b.scan(first, &[zeros], &[phi], |_, _, x, c| {
+            c[0] / (c[0] * x[0]) + c[0]
+        });
+        let selected = b.where_((zeros * zeros).gt(0.0), infinite, zeros);
+        b.factor(-(selected * selected).sum() * 0.1);
+        b.factor(
+            -((ignores * 0.1) * ignores).sum() - (copies * copies).sum() * 0.2 - guarded.sum(),
+        );
+        check(b, seed, "scan");
+    }
+}
+
+#[test]
+fn broadcasting_folded_constants_and_repeated_operands_match() {
+    for seed in 0..5 {
+        let b = GraphBuilder::new();
+        let row = b.gaussian_with_shape(&[4], 0.0, 1.0);
+        let column = b.gaussian_with_shape(&[3, 1], 0.0, 1.0);
+        let s = b.half_gaussian(1.0);
+        // computed from constants alone, so computed once
+        let x = b.constant(DoubleTensor::vector(vec![0.1, 0.5, 1.5, 2.5]));
+        let fixed = (x.reshape(&[4, 1]) - x.reshape(&[1, 4])) * 2.0;
+        let squared = (fixed / s) * (fixed / s);
+        let k = (squared * -0.5).exp().sum();
+        // rows and columns broadcast against each other (rows repeated, elements repeated), in both positions and
+        // with an operand that already has a cotangent, plus one broadcast in the middle
+        let outer = column * row - row / (column * column + 1.0);
+        let cube = row.reshape(&[2, 1, 2]) * b.gaussian_with_shape(&[2, 3, 1], 0.0, 1.0);
+        let twice = row * row + (row - row) + row;
+        let mu = outer + twice;
+        let y = b.gaussian(mu, s + 0.5);
+        b.observe(y, DoubleTensor::zeros(&[3, 4]));
+        // a Gaussian whose parameters are broadcast over its value, and powers of latents
+        let z = b.gaussian_with_shape(&[3, 4], column, (row * 0.2).exp());
+        b.factor(-(z * cube.sum()).pow(2.0).sum() * 0.01 - s.pow(column).sum() - k * 0.1);
+        b.factor(-(cube * cube).sum_axes(&[1]).sum() * 0.1);
+        let identity = column.sum_axes(&[-1]);
+        b.factor(-(identity * identity).sum() * 0.1);
+        check(b, seed, "broadcast");
+    }
+}
+
+#[test]
+fn cotangents_added_to_earlier_ones_and_masked_branches_match() {
+    for seed in 0..10 {
+        let b = GraphBuilder::new();
+        let a = b.gaussian_with_shape(&[3], 0.0, 1.0);
+        let c = b.gaussian_with_shape(&[2, 1], 0.0, 1.0);
+        // each element of `a` read several times, and each of `c` from several rows
+        let picked = a.gather(
+            0,
+            b.int_constant(IntTensor::vector(vec![2, 0, 0, 1, 0, 2, 0])),
+        );
+        let spread = c * b.constant(
+            DoubleTensor::new(
+                &[3, 2, 4],
+                (0..24).map(|i| (i as f64 * 0.7).sin()).collect(),
+            )
+            .unwrap(),
+        );
+        b.factor(-(picked * picked * 0.3).sum() - (spread * spread).sum() * 0.1);
+        // used after those, so that they already have a cotangent when the reverse pass reaches them
+        let total = (a * 0.37).exp().sum() + (c * 0.71).exp().sum();
+        // a branch that is −∞ with an infinite derivative, where it isn't selected
+        let guarded = b.where_(total.gt(-1e9), a, (a * 0.0).ln());
+        let divided = b.where_(total.gt(-1e9), c, c / (c * 0.0));
+        let y = b.gaussian(guarded.sum() + divided.sum(), total);
+        b.observe(y, DoubleTensor::scalar(0.4));
+        check(b, seed, "cotangents");
+    }
+}
+
+#[test]
+fn nodes_without_a_value_in_the_state_match() {
+    let build = || {
+        let b = GraphBuilder::new();
+        let a = b.gaussian_with_shape(&[2], 0.0, 1.0);
+        let s = b.half_gaussian(1.0);
+        b.set_value(a, DoubleTensor::vector(vec![0.3, -0.4]));
+        b.set_value(s, DoubleTensor::scalar(0.8));
+        let x = b.constant(DoubleTensor::vector(vec![0.1, 0.5]));
+        // from constants alone: read by kernels, a term and an op computed by its general rules
+        let fixed = (x * 2.0).exp() + x;
+        let matrix = fixed.reshape(&[1, 2]);
+        let y = b.gaussian(
+            a * fixed + matrix.matmul(a.reshape(&[2, 1])).sum(),
+            fixed * s,
+        );
+        b.observe(y, DoubleTensor::vector(vec![0.2, 0.9]));
+        // from an observed value, which is not a constant
+        let seen = b.gaussian(0.0, 1.0);
+        b.observe(seen, DoubleTensor::scalar(0.6));
+        b.factor(-(a * seen.exp() * (seen * 2.0)).sum());
+        b.build().unwrap()
+    };
+    let (graph, state) = build();
+    let missing = graph.ids().filter(|&id| state.value(id).is_none()).count();
+    assert!(missing > 5, "the deterministic nodes have no value");
+    let model = Model::new(graph, &state).unwrap();
+    let param = Parameterisation::new(&model, &state).unwrap();
+    assert_identical(&param, &state, "missing values");
+    // (and they agree on a possible point)
+    let z = param.from_state(&state).unwrap();
+    let mut compiled = param.compile(&state).unwrap();
+    let (log_prob, gradient) = param
+        .log_prob_and_gradient_compiled(&mut compiled, &z, true, &state)
+        .unwrap();
+    assert!(log_prob.is_finite() && gradient.is_some());
+}
+
+#[test]
+fn scale_priors_and_vector_gaussians_match() {
+    for seed in 0..5 {
+        let b = GraphBuilder::new();
+        let top = b.half_cauchy(2.0);
+        let scales = b.half_cauchy_with_shape(&[3], top);
+        let sigma = b.half_gaussian_with_shape(&[3], scales);
+        let widths = b.log_normal_with_shape(&[3], sigma, top + 0.1);
+        // a covariance from the latents
+        let identity = b.constant(DoubleTensor::eye(3).unwrap());
+        let covariance = identity * widths + identity + 0.2;
+        let mu = b.gaussian_with_shape(&[3], 0.0, 1.0);
+        let y = b.multivariate_gaussian(mu, covariance);
+        b.observe(y, DoubleTensor::vector(vec![0.4, -1.0, 2.0]));
+        check(b, seed, "scale priors");
+    }
 }

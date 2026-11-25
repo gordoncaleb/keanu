@@ -342,21 +342,24 @@ impl<'a> LogNormal<'a> {
     /// The element-wise log probability of x, broadcasting x with the parameters (-infinity outside the support).
     pub fn log_prob(&self, x: &DoubleTensor) -> Result<DoubleTensor> {
         map((x, &*self.mu, &*self.sigma), |(x, mu, sigma)| {
-            if x <= 0.0 {
-                return f64::NEG_INFINITY;
-            }
-            -((x.ln() - mu).powi(2) / (2.0 * sigma * sigma) + (sigma * x).ln() + LN_SQRT_2PI)
+            log_normal_log_prob(x, mu, sigma)
         })
+    }
+
+    /// One element's log density and its derivatives with respect to x, mu and sigma: what [`Self::log_prob`] and
+    /// [`Self::d_log_prob`] compute for each element.
+    #[inline]
+    pub fn element_log_prob_and_gradient(x: f64, mu: f64, sigma: f64) -> (f64, [f64; 3]) {
+        (
+            log_normal_log_prob(x, mu, sigma),
+            log_normal_gradient(x, mu, sigma),
+        )
     }
 
     /// The element-wise derivatives of [`Self::log_prob`] with respect to x and each parameter.
     pub fn d_log_prob(&self, x: &DoubleTensor) -> Result<LogNormalGradient> {
         let [x, mu, sigma] = map_n((x, &*self.mu, &*self.sigma), |(x, m, s)| {
-            [
-                -((x.ln() - m) / (s * s) + 1.0) / x,
-                (x.ln() - m) / (s * s),
-                (x.ln() - m).powi(2) / (s * s * s) - 1.0 / s,
-            ]
+            log_normal_gradient(x, m, s)
         })?;
         Ok(LogNormalGradient { x, mu, sigma })
     }
@@ -368,6 +371,25 @@ impl<'a> LogNormal<'a> {
             .sample(shape, rng)?
             .exp())
     }
+}
+
+#[inline]
+fn log_normal_log_prob(x: f64, mu: f64, sigma: f64) -> f64 {
+    if x <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    -((x.ln() - mu).powi(2) / (2.0 * sigma * sigma) + (sigma * x).ln() + LN_SQRT_2PI)
+}
+
+/// The derivatives of [`log_normal_log_prob`] with respect to x, mu and sigma.
+#[inline]
+fn log_normal_gradient(x: f64, mu: f64, sigma: f64) -> [f64; 3] {
+    let centred = x.ln() - mu;
+    [
+        -(centred / (sigma * sigma) + 1.0) / x,
+        centred / (sigma * sigma),
+        centred.powi(2) / (sigma * sigma * sigma) - 1.0 / sigma,
+    ]
 }
 
 /// Pareto distribution with minimum value `location` and shape `scale`.

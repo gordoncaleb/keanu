@@ -1095,6 +1095,22 @@ impl<'a> BernoulliLogit<'a> {
         })
     }
 
+    /// One element's log probability and its derivative with respect to the logit: what [`Self::log_prob`] and
+    /// [`Self::d_log_prob`] compute for each element, taking the exponential they share once.
+    #[inline]
+    pub fn element_log_prob_and_gradient(x: bool, eta: f64) -> (f64, f64) {
+        // ln σ(−m) and σ(m), which is −(d/dm) ln σ(−m)
+        let m = if x { -eta } else { eta };
+        let (softplus, sigmoid) = if m > 0.0 {
+            let e = (-m).exp();
+            (m + e.ln_1p(), 1.0 / (1.0 + e))
+        } else {
+            let e = m.exp();
+            (e.ln_1p(), e / (1.0 + e))
+        };
+        (-softplus, if x { sigmoid } else { -sigmoid })
+    }
+
     /// σ(−η) where true and −σ(η) where false.
     pub fn d_log_prob(&self, x: &BoolTensor) -> Result<BernoulliLogitGradient> {
         Ok(BernoulliLogitGradient {

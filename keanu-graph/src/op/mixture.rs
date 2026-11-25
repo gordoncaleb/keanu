@@ -113,19 +113,25 @@ impl<'p, 'v> Parameters<'p, 'v> {
 /// Why mixture weights with `count` components along their last axis are outside their valid region (the
 /// simplex: non-negative and summing to 1 within [`WEIGHT_TOLERANCE`]), if they are.
 pub(crate) fn invalid_weights(weights: &DoubleTensor, count: usize) -> Option<String> {
-    weights.as_slice().chunks(count.max(1)).find_map(|row| {
-        // written so that NaN weights fail too
-        if !row.iter().all(|&w| w >= 0.0) {
-            return Some(format!("mixture weights must be non-negative, got {row:?}"));
-        }
-        let total: f64 = row.iter().sum();
-        ((total - 1.0).abs() > WEIGHT_TOLERANCE)
-            .then(|| format!("mixture weights must sum to 1, got {row:?}"))
-    })
+    weights
+        .as_slice()
+        .chunks(count.max(1))
+        .find_map(invalid_weight_row)
+}
+
+/// Why one set of mixture weights is outside its valid region, if it is.
+pub(crate) fn invalid_weight_row(row: &[f64]) -> Option<String> {
+    // written so that NaN weights fail too
+    if !row.iter().all(|&w| w >= 0.0) {
+        return Some(format!("mixture weights must be non-negative, got {row:?}"));
+    }
+    let total: f64 = row.iter().sum();
+    ((total - 1.0).abs() > WEIGHT_TOLERANCE)
+        .then(|| format!("mixture weights must sum to 1, got {row:?}"))
 }
 
 /// The log contribution of a component. A zero weight excludes even a singular density.
-pub(super) fn weighted_log_term(weight: f64, log_density: f64) -> f64 {
+pub(crate) fn weighted_log_term(weight: f64, log_density: f64) -> f64 {
     if weight == 0.0 {
         f64::NEG_INFINITY
     } else {
@@ -134,7 +140,7 @@ pub(super) fn weighted_log_term(weight: f64, log_density: f64) -> f64 {
 }
 
 /// logsumexp of the weighted component terms. A NaN term (an invalid component) makes the result NaN.
-pub(super) fn log_sum_exp(terms: &[f64]) -> f64 {
+pub(crate) fn log_sum_exp(terms: &[f64]) -> f64 {
     if terms.iter().any(|t| t.is_nan()) {
         return f64::NAN;
     }
@@ -147,7 +153,7 @@ pub(super) fn log_sum_exp(terms: &[f64]) -> f64 {
 }
 
 /// A derivative with a zero coefficient contributes nothing, even at a singularity.
-pub(super) fn scale_derivative(coefficient: f64, derivative: f64) -> f64 {
+pub(crate) fn scale_derivative(coefficient: f64, derivative: f64) -> f64 {
     if coefficient == 0.0 {
         0.0
     } else {

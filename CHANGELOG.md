@@ -24,12 +24,15 @@ tag. `RUST_MIGRATION_PLAN.md` describes the rewrite and `book/src/from-java.md` 
 - Added a benchmark of ten example models written for Keanu, Stan and PyMC (`benchmarks/ppl`), comparing time
   and effective sample size per second with each library's NUTS. Results are in `docs/benchmarks.md`.
 - NUTS evaluates a `CompiledModel` of the log probability (`Parameterisation::compile`): the nodes that depend on
-  the latents get registers reused between evaluations, element-wise ops, constant-index gathers and element moves
-  run as vectorised kernels, and Gaussian and location-scale Student-t terms are computed in place. Its results are bit-for-bit those of the
+  the latents get registers reused between evaluations, over which element-wise ops, broadcasts, constant-index
+  gathers, element moves and scalar scans run in place. Gaussian, Student-t, half-Gaussian, half-Cauchy, log-normal,
+  Bernoulli-logit and Gaussian mixture terms are computed from them too. Its results are bit-for-bit those of the
   general path, so sampling draws exactly the same values as before, faster.
-- Scan bodies of scalars and small ODE right-hand sides run on compiled tapes (stochastic volatility gradients 12×
-  and Lotka–Volterra 9× faster). First-order gradients of the jet-based families skip second derivatives, a
-  multivariate Gaussian factorises its covariance once per gradient, and NUTS allocates less per leapfrog step.
+- Small ODE right-hand sides run on compiled tapes, first-order gradients of the jet-based families skip second
+  derivatives, small Cholesky factorisations and their inverses are vectorised, a multivariate Gaussian factorises
+  its covariance once per gradient, and NUTS allocates less per leapfrog step.
+- `element_log_prob_and_gradient` on `HalfGaussian`, `HalfCauchy`, `LogNormal` and `BernoulliLogit` gives one
+  element's log density and derivatives.
 
 ### Stan and PyMC example coverage
 

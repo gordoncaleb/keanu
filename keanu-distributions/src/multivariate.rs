@@ -163,6 +163,23 @@ impl<'a> MultivariateGaussian<'a> {
         let d_mu_batched =
             precision_times_diff.reshape(&with_suffix(batch(&result_shape, 1), &[n]))?;
         let cov_inv = cholesky.cholesky_inverse()?;
+        if result_shape.len() == 1 && self.covariance.rank() == 2 && self.mu.shape() == x.shape() {
+            // one event: ½ (a aᵀ − Σ⁻¹) in one pass
+            let a = precision_times_diff.as_slice();
+            let mut d_cov = Vec::with_capacity(n * n);
+            for (row, &ai) in cov_inv.as_slice().chunks_exact(n.max(1)).zip(a) {
+                d_cov.extend(row.iter().zip(a).map(|(v, &aj)| (ai * aj - v) * 0.5));
+            }
+            let d_cov = DoubleTensor::new(&[n, n], d_cov)?;
+            return Ok((
+                log_prob,
+                Some(MultivariateGaussianGradient {
+                    x: d_mu_batched.neg(),
+                    mu: d_mu_batched,
+                    covariance: d_cov,
+                }),
+            ));
+        }
         let outer = precision_times_diff.matmul_transposed(&precision_times_diff, false, true)?;
         let d_cov_batched = &outer.sub(&cov_inv)? * 0.5;
         Ok((

@@ -227,17 +227,66 @@ impl DoubleTensor {
                     return Err(TensorError::SingularMatrix);
                 }
                 l_inv[j * n + j] = 1.0 / diagonal;
-                for i in j + 1..n {
-                    let sum: f64 = (j..i).map(|k| l[i * n + k] * l_inv[k * n + j]).sum();
-                    l_inv[i * n + j] = -sum / l[i * n + i];
+            }
+            // row by row, every sum over k accumulated along whole rows (which vectorises)
+            for i in 1..n {
+                let (above, row) = l_inv.split_at_mut(i * n);
+                let row = &mut row[..n];
+                row[..i].fill(-0.0);
+                let factors = &l[i * n..i * n + i];
+                let mut k = 0;
+                while k + 4 <= i {
+                    // four rows at a time over the columns they share, then each one's further columns
+                    add_multiples(row, &factors[k..k + 4], &above[k * n..], n, k + 1);
+                    for row_k in k + 1..k + 4 {
+                        for j in k + 1..=row_k {
+                            row[j] += factors[row_k] * above[row_k * n + j];
+                        }
+                    }
+                    k += 4;
+                }
+                for k in k..i {
+                    let factor = factors[k];
+                    for (sum, &v) in row[..=k].iter_mut().zip(&above[k * n..k * n + k + 1]) {
+                        *sum += factor * v;
+                    }
+                }
+                let diagonal = l[i * n + i];
+                for sum in &mut row[..i] {
+                    *sum = -*sum / diagonal;
                 }
             }
-            // A⁻¹ = L⁻ᵀ L⁻¹
+            // A⁻¹ = L⁻ᵀ L⁻¹, its lower triangle accumulated one row of L⁻¹ at a time, then mirrored
+            out.fill(-0.0);
+            let mut k = 0;
+            while k + 4 <= n {
+                let rows = &l_inv[k * n..(k + 4) * n];
+                for i in 0..=k {
+                    let factors = [rows[i], rows[n + i], rows[2 * n + i], rows[3 * n + i]];
+                    add_multiples(&mut out[i * n..], &factors, rows, n, i + 1);
+                }
+                // the rows below the first reach further
+                for r in 1..4 {
+                    let row = &rows[r * n..(r + 1) * n];
+                    for i in k + 1..=k + r {
+                        for (sum, &v) in out[i * n..=i * n + i].iter_mut().zip(row) {
+                            *sum += row[i] * v;
+                        }
+                    }
+                }
+                k += 4;
+            }
+            for k in k..n {
+                let row_k = &l_inv[k * n..k * n + k + 1];
+                for (i, &factor) in row_k.iter().enumerate() {
+                    for (sum, &v) in out[i * n..=i * n + i].iter_mut().zip(row_k) {
+                        *sum += factor * v;
+                    }
+                }
+            }
             for i in 0..n {
-                for j in 0..=i {
-                    let value: f64 = (i..n).map(|k| l_inv[k * n + i] * l_inv[k * n + j]).sum();
-                    out[i * n + j] = value;
-                    out[j * n + i] = value;
+                for j in 0..i {
+                    out[j * n + i] = out[i * n + j];
                 }
             }
         }
@@ -857,6 +906,26 @@ fn substitute_in_place(
             t[i * n + j]
         }
     };
+    if k == 1 {
+        // one right-hand side: the same subtractions in the same order, without rows of one element
+        let x = &mut x[..n];
+        let mut solve = |i: usize, solved: std::ops::Range<usize>| {
+            let mut xi = x[i];
+            for j in solved {
+                let factor = at(i, j);
+                if factor != 0.0 {
+                    xi -= factor * x[j];
+                }
+            }
+            x[i] = xi / at(i, i);
+        };
+        if forward {
+            (0..n).for_each(|i| solve(i, 0..i));
+        } else {
+            (0..n).rev().for_each(|i| solve(i, i + 1..n));
+        }
+        return;
+    }
     let mut solve_row = |i: usize, solved: &mut dyn Iterator<Item = usize>| {
         for j in solved {
             let factor = at(i, j);
@@ -922,8 +991,67 @@ fn cholesky_inverse_large(l: &[f64], n: usize, out: &mut [f64]) -> Result<()> {
     Ok(())
 }
 
+/// Adds four multiples of vectors of `len` elements, `stride` apart in `vectors`, to `to`, one after the other.
+#[inline]
+fn add_multiples(to: &mut [f64], factors: &[f64], vectors: &[f64], stride: usize, len: usize) {
+    let &[fa, fb, fc, fd] = factors else {
+        unreachable!("four factors")
+    };
+    let (a, b) = (&vectors[..len], &vectors[stride..stride + len]);
+    let (c, d) = (
+        &vectors[2 * stride..2 * stride + len],
+        &vectors[3 * stride..3 * stride + len],
+    );
+    let to = &mut to[..len];
+    for k in 0..len {
+        to[k] = (((to[k] + fa * a[k]) + fb * b[k]) + fc * c[k]) + fd * d[k];
+    }
+}
+
+/// The size from which [`cholesky_lower_by_columns`] is faster than the element by element loop.
+const VECTOR_CHOLESKY: usize = 12;
+
+/// [`cholesky_lower_into`], with each column's dot products accumulated together along the previous columns, which
+/// are kept contiguous (so the loops vectorise): the same sums in the same order.
+fn cholesky_lower_by_columns(a: &[f64], n: usize, out: &mut [f64]) -> Result<()> {
+    let mut columns: Scratch = smallvec::smallvec![0.0; n * n];
+    let mut dots: Scratch = smallvec::smallvec![0.0; n];
+    for j in 0..n {
+        let dots = &mut dots[j..];
+        dots.fill(-0.0);
+        let (done, column) = columns.split_at_mut(j * n);
+        let mut blocks = done.chunks_exact(4 * n);
+        for block in &mut blocks {
+            let factors = [block[j], block[n + j], block[2 * n + j], block[3 * n + j]];
+            add_multiples(dots, &factors, &block[j..], n, n - j);
+        }
+        for previous in blocks.remainder().chunks_exact(n) {
+            let factor = previous[j];
+            for (dot, &l) in dots.iter_mut().zip(&previous[j..]) {
+                *dot += l * factor;
+            }
+        }
+        let diagonal = a[j * n + j] - dots[0];
+        if diagonal.is_nan() || diagonal <= 0.0 {
+            return Err(TensorError::NotPositiveDefinite);
+        }
+        let ljj = diagonal.sqrt();
+        out[j * n + j] = ljj;
+        column[j] = ljj;
+        for i in j + 1..n {
+            let l = (a[i * n + j] - dots[i - j]) / ljj;
+            out[i * n + j] = l;
+            column[i] = l;
+        }
+    }
+    Ok(())
+}
+
 /// Lower Cholesky factor of one n × n matrix (reading only its lower triangle) into `out`, which must be zeroed.
 fn cholesky_lower_into(a: &[f64], n: usize, out: &mut [f64]) -> Result<()> {
+    if n >= VECTOR_CHOLESKY {
+        return cholesky_lower_by_columns(a, n, out);
+    }
     for j in 0..n {
         let row_j = j * n;
         let diagonal = a[row_j + j] - out[row_j..row_j + j].iter().map(|l| l * l).sum::<f64>();

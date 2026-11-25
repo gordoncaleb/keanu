@@ -429,11 +429,10 @@ fn memo_ln_gamma(x: f64, first: bool, second: bool) -> [f64; 3] {
     LN_GAMMA_MEMO.with(|memo| {
         let mut entries = memo.get();
         for slot in 0..2 {
-            if let Some(entry) = entries[slot]
-                && entry.x == x
-                && (entry.computed[0] || !first)
-                && (entry.computed[1] || !second)
-            {
+            let known = entries[slot].filter(|entry| {
+                entry.x == x && (entry.computed[0] || !first) && (entry.computed[1] || !second)
+            });
+            if let Some(entry) = known {
                 if slot == 1 {
                     entries.swap(0, 1);
                     memo.set(entries);

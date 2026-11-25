@@ -240,3 +240,68 @@ fn cholesky_inverse_matches_the_inverse_above_the_faer_threshold() {
         Err(TensorError::SingularMatrix)
     ));
 }
+
+/// The factorisation, its inverse and a solve of one right-hand side form the same sums in the same order as the
+/// textbook loops, so their results are the same to the last bit.
+#[test]
+fn small_factorisations_are_exactly_the_textbook_loops() {
+    let mut rng = Lcg(5);
+    for n in (1..=40).chain([63, 64]) {
+        let b = DoubleTensor::new(&[n, n], rng.values(n * n)).unwrap();
+        let eye = &DoubleTensor::eye(n).unwrap() * n as f64;
+        let a = b.matmul_transposed(&b, false, true).unwrap();
+        let a = a.add(&eye).unwrap();
+        let m = a.as_slice();
+        let mut l = vec![0.0; n * n];
+        for j in 0..n {
+            let dot =
+                |l: &[f64], i: usize| -> f64 { (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum() };
+            let diagonal: f64 = m[j * n + j] - dot(&l, j);
+            l[j * n + j] = diagonal.sqrt();
+            for i in j + 1..n {
+                l[i * n + j] = (m[i * n + j] - dot(&l, i)) / l[j * n + j];
+            }
+        }
+        let factor = a.cholesky().unwrap();
+        assert_eq!(factor.as_slice(), &l[..], "cholesky, n = {n}");
+
+        let mut l_inv = vec![0.0; n * n];
+        for j in 0..n {
+            l_inv[j * n + j] = 1.0 / l[j * n + j];
+            for i in j + 1..n {
+                let sum: f64 = (j..i).map(|k| l[i * n + k] * l_inv[k * n + j]).sum();
+                l_inv[i * n + j] = -sum / l[i * n + i];
+            }
+        }
+        let mut inverse = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                inverse[i * n + j] = (i.max(j)..n)
+                    .map(|k| l_inv[k * n + i] * l_inv[k * n + j])
+                    .sum();
+            }
+        }
+        let computed = factor.cholesky_inverse().unwrap();
+        assert_eq!(computed.as_slice(), &inverse[..], "inverse, n = {n}");
+
+        let rhs = rng.values(n);
+        let mut y = rhs.clone();
+        for i in 0..n {
+            for j in 0..i {
+                y[i] -= l[i * n + j] * y[j];
+            }
+            y[i] /= l[i * n + i];
+        }
+        let column = DoubleTensor::new(&[n, 1], rhs).unwrap();
+        let forward = factor.solve_triangular(&column, true, false).unwrap();
+        assert_eq!(forward.as_slice(), &y[..], "forward, n = {n}");
+        for i in (0..n).rev() {
+            for j in i + 1..n {
+                y[i] -= l[j * n + i] * y[j];
+            }
+            y[i] /= l[i * n + i];
+        }
+        let back = factor.solve_triangular(&forward, true, true).unwrap();
+        assert_eq!(back.as_slice(), &y[..], "back, n = {n}");
+    }
+}

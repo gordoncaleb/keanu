@@ -44,6 +44,7 @@ MODELS = [
 # Keanu starts every chain at the example's starting point. Stan and PyMC use their own default initialisation
 # except where that fails: from Stan's random inits some Lotka–Volterra chains get stuck far from the posterior.
 INITS = {"lotka_volterra": {"rates": [0.8, 0.6, 0.6, 0.5]}}
+STAN_WARMUP_LEAPFROG = {}
 TARGET_ACCEPT = {"eight_schools": 0.95, "stochastic_volatility": 0.95, "lotka_volterra": 0.9}
 
 
@@ -78,33 +79,47 @@ def run_stan(models):
         compile_start = time.perf_counter()
         sm = cmdstanpy.CmdStanModel(stan_file=HERE / "stan" / f"{model}.stan")
         compile_seconds = time.perf_counter() - compile_start
+
+        def sample(save_warmup):
+            return sm.sample(
+                data=str(data),
+                chains=CHAINS,
+                parallel_chains=CHAINS,
+                iter_warmup=WARMUP,
+                iter_sampling=DRAWS,
+                adapt_delta=TARGET_ACCEPT.get(model, 0.8),
+                seed=SEED,
+                inits=INITS.get(model),
+                save_warmup=save_warmup,
+                show_progress=False,
+                show_console=False,
+            )
+
         start = time.perf_counter()
-        fit = sm.sample(
-            data=str(data),
-            chains=CHAINS,
-            parallel_chains=CHAINS,
-            iter_warmup=WARMUP,
-            iter_sampling=DRAWS,
-            adapt_delta=TARGET_ACCEPT.get(model, 0.8),
-            seed=SEED,
-            inits=INITS.get(model),
-            save_warmup=True,
-            show_progress=False,
-            show_console=False,
+        fit = sample(save_warmup=False)
+        wall = time.perf_counter() - start
+        # CmdStan's own clock: the slowest chain's warm-up and sampling, without launching the process
+        seconds = max(
+            float(re.search(r"([\d.]+) seconds \(Total\)", Path(csv).read_text()).group(1))
+            for csv in fit.runset.csv_files
         )
-        seconds = time.perf_counter() - start
-        draws = fit.draws(inc_warmup=True)  # [iteration, chain, column]
         names = list(fit.column_names)
-        leapfrog = draws[:, :, names.index("n_leapfrog__")]
-        divergent = draws[WARMUP:, :, names.index("divergent__")]
+        draws = fit.draws()  # [iteration, chain, column]
+        divergent = draws[:, :, names.index("divergent__")]
+        # the warm-up's steps need the warm-up saved, which costs time writing it: counted once, not timed
+        if model not in STAN_WARMUP_LEAPFROG:
+            warmup = sample(save_warmup=True).draws(inc_warmup=True)[:WARMUP]
+            STAN_WARMUP_LEAPFROG[model] = int(warmup[:, :, names.index("n_leapfrog__")].sum())
+        warmup_leapfrog = STAN_WARMUP_LEAPFROG[model]
         arrays = {}
         for col in keanu_columns(model):
-            arrays[col] = draws[WARMUP:, :, names.index(stan_name(col))].T
+            arrays[col] = draws[:, :, names.index(stan_name(col))].T
         stats = {
             "seconds": seconds,
+            "wall_seconds": wall,
             "compile_seconds": compile_seconds,
-            "leapfrog": int(leapfrog.sum()),
-            "warmup_leapfrog": int(leapfrog[:WARMUP].sum()),
+            "leapfrog": warmup_leapfrog + int(draws[:, :, names.index("n_leapfrog__")].sum()),
+            "warmup_leapfrog": warmup_leapfrog,
             "divergences": int(divergent.sum()),
         }
         write_draws(model, "stan", keanu_columns(model), arrays, stats)

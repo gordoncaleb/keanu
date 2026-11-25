@@ -404,6 +404,17 @@ impl ScanBody {
         registers
     }
 
+    /// The scan as a program over registers, if its body is compiled to a tape (and its output is computed).
+    pub(crate) fn program(&self) -> Option<super::scan_tape::ScanProgram> {
+        super::scan_tape::ScanProgram::new(
+            self.tape.as_ref()?,
+            self.carry,
+            &self.xs,
+            &self.constants,
+            self.output,
+        )
+    }
+
     /// The stacked outputs of the steps, run on the tape.
     fn tape_outputs(
         &self,

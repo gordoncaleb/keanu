@@ -28,9 +28,10 @@ the same data, and compared on time and effective sample size (ESS) per second.
   Lotka–Volterra, 0.8 otherwise). Each library uses its own default initialisation except for Lotka–Volterra, where
   Stan's and PyMC's random initial values strand chains far from the posterior, so every library starts there from
   the example's centres.
-- **Time** is the wall time of sampling, after compilation: Keanu's from the start of the chains to the end, Stan's
-  from launching CmdStan to its exit (the model is compiled beforehand), PyMC's `sampling_time` (its compile time is
-  excluded).
+- **Time** is sampling time, after compilation. Keanu's is the wall time from the start of the chains to the end,
+  Stan's is what CmdStan reports for its slowest chain (warm-up and sampling, not launching the process; the wall
+  time is kept as `wall_seconds`), and PyMC's is `sampling_time`. CmdStan saves only the draws after warm-up in the
+  timed runs; its warm-up's leapfrog steps are counted in one further run that is not timed.
 - **ESS** is the minimum over every parameter of ArviZ's rank-normalised bulk and tail ESS, computed by the same code
   for all three libraries' draws.
 - **Leapfrog steps** are counted over warm-up and sampling; time per gradient is wall time × chains ÷ steps.

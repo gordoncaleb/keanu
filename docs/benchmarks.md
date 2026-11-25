@@ -272,47 +272,44 @@ inference workload that needs them.
 
 Ten of the examples written for Keanu, Stan (CmdStan 2.40) and PyMC 6.4, sampled with each library's NUTS on the
 same data: 4 chains in parallel, 1000 warm-up iterations and 1000 draws each. The method, the models and how to run
-it are in [`benchmarks/ppl`](../benchmarks/ppl/README.md). Apple M1 (8 cores), 2026-11-13; the machine was shared
-with other work, so each library's time is the fastest of three interleaved runs. ESS is the minimum bulk or tail
-ESS over every parameter, by the same ArviZ code for all three. PyMC's Lotka–Volterra (`pm.ode`) was not run.
+it are in [`benchmarks/ppl`](../benchmarks/ppl/README.md). Apple M1 (8 cores), 2026-11-25, on a machine shared with
+other work. Keanu's and Stan's times are the fastest of five interleaved runs; PyMC's are the fastest of three, from
+an interleaved run shortly before. Stan's time is the one CmdStan reports (the slowest chain, without launching the
+process, saving only the draws after warm-up); CmdStan is built with its default flags. ESS is the minimum bulk or
+tail ESS over every parameter, by the same ArviZ code for all three. PyMC's Lotka–Volterra (`pm.ode`) was not run.
 
-| Model | Keanu before (s) | Keanu (s) | Stan (s) | PyMC (s) | Keanu ESS/s | Stan ESS/s | PyMC ESS/s |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| eight schools (non-centred) | 0.39 | 0.07 | 0.11 | 0.92 | 18,705 | 16,700 | 2,297 |
-| radon (centred) | 1.65 | 0.83 | 0.82 | 0.93 | 1,878 | 1,743 | 914 |
-| robust regression | 1.13 | 0.09 | 0.11 | 0.59 | 29,090 | 21,406 | 3,888 |
-| stochastic volatility | 58.59 | 3.92 | 2.94 | 9.08 | 282 | 380 | 70 |
-| GP regression | 4.25 | 1.48 | 1.04 | 1.24 | 1,174 | 1,640 | 1,317 |
-| Gaussian mixture | 2.05 | 1.50 | 1.23 | 0.99 | 1,598 | 1,659 | 2,501 |
-| item response | 7.52 | 2.96 | 2.39 | 3.19 | 464 | 527 | 238 |
-| hidden Markov model | 2.32 | 1.70 | 3.84 | 6.86 | 1,437 | 664 | 432 |
-| disease mapping (BYM2) | 7.88 | 2.10 | 2.17 | 7.84 | 173 | 158 | 39 |
-| Lotka–Volterra (ODE) | 83.28 | 7.65 | 12.59 | — | 126 | 63 | — |
+| Model | Keanu (s) | Stan (s) | PyMC (s) | Stan ÷ Keanu | Keanu µs/gradient | Stan µs/gradient | Keanu ESS/s | Stan ESS/s | PyMC ESS/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| eight schools (non-centred) | 0.040 | 0.057 | 0.70 | 1.43× | 1.3 | 1.9 | 34,630 | 31,826 | 3,028 |
+| radon (centred) | 0.40 | 0.65 | 0.70 | 1.63× | 13.4 | 21.6 | 3,932 | 2,204 | 1,206 |
+| robust regression | 0.039 | 0.052 | 0.45 | 1.35× | 3.1 | 4.1 | 68,793 | 45,900 | 5,098 |
+| stochastic volatility | 1.89 | 2.37 | 6.60 | 1.25× | 16.3 | 19.3 | 582 | 470 | 96 |
+| GP regression | 0.70 | 0.86 | 0.95 | 1.24× | 45.9 | 59.6 | 2,485 | 1,985 | 1,712 |
+| Gaussian mixture | 0.46 | 1.01 | 0.74 | 2.18× | 23.0 | 52.8 | 5,158 | 2,021 | 3,325 |
+| item response | 1.68 | 1.98 | 2.65 | 1.18× | 26.8 | 31.1 | 818 | 639 | 287 |
+| hidden Markov model | 1.39 | 3.37 | 5.46 | 2.42× | 107.7 | 261.5 | 1,751 | 757 | 542 |
+| disease mapping (BYM2) | 1.46 | 1.72 | 6.56 | 1.18× | 12.1 | 14.6 | 250 | 200 | 47 |
+| Lotka–Volterra (ODE) | 6.06 | 6.81 | — | 1.12× | 161.0 | 170.8 | 159 | 116 | — |
 
-"Keanu before" is the first measurement, before the performance work below. Every model's posterior means agree with
-Stan's to within 0.1 posterior standard deviations (0.13 for PyMC's item response). Keanu and Stan take the same
-number of leapfrog steps to within a few percent (both run Stan's NUTS and adaptation), so the differences are the
-cost of a gradient.
+Every model's posterior means agree with Stan's to within 0.1 posterior standard deviations (0.12 for PyMC's item
+response). Keanu and Stan take the same number of leapfrog steps to within about 6% (both run Stan's NUTS and
+adaptation), so the differences are mostly the cost of a gradient. µs/gradient is wall time × chains ÷ steps. The
+smallest lead is Lotka–Volterra's, 6% per gradient and within the noise of this machine.
 
-What changed (the draws are bit-for-bit the same as before every change):
+An earlier version of this table counted launching CmdStan and writing its warm-up draws in Stan's time, which
+flattered Keanu on the models that take less than a second.
+
+What makes it fast (the draws are bit-for-bit those of the general code):
 
 - **Compiled log densities for NUTS** (`CompiledModel`): the nodes that depend on the latents get registers reused
-  from one evaluation to the next, element-wise ops, constant-index gathers and element moves run as vectorised
-  kernels over them, Gaussian and Student-t terms are computed from the registers (the Student-t's normaliser once
-  for a shared ν and σ: robust regression gradient 15 → 6 µs), and everything else runs through its general
-  rules. Leapfrog steps no longer set the state, and the gradient is pulled back through the transforms without
-  allocating.
-- **Compiled loop and ODE bodies**: a scan of scalars runs on a register tape (stochastic volatility gradient 277 →
-  24 µs) and small ODE right-hand sides on an element tape with batched forward tangents (Lotka–Volterra 753 →
-  81 µs).
-- **Gradient-only jets** skip second derivatives (Student-t: no trigamma), and lnΓ and ψ remember their last
-  arguments, which a broadcast shape parameter repeats (Student-t regression gradient 58 → 15 µs).
-- **Merged dimensions** in broadcasting, strided reads and reductions, a fused multivariate Gaussian (one Cholesky
-  factorisation per gradient), a direct scatter for `gather`'s reverse rule, and a table of ln k! for counts.
+  from one evaluation to the next. Element-wise ops, broadcasts, constant-index gathers, element moves and scans of
+  scalars run over them in place, nodes computed from constants alone are computed once, and no cotangent is formed
+  for an operand that doesn't depend on the latents. Everything else runs through its general rules.
+- **Terms from the registers**: Gaussian, location-scale Student-t, half-Gaussian, half-Cauchy, log-normal,
+  Bernoulli-logit and Gaussian mixture terms, which take the logarithms and normalisers that elements share once
+  (and Bernoulli-logit the one exponential its value and derivative share).
+- **Small dense linear algebra**: the Cholesky factor and its inverse accumulate their sums along rows, four at a
+  time, in the same order as the textbook loops, and a multivariate Gaussian factorises its covariance once.
+- **ODE right-hand sides** on an element tape with batched forward tangents.
+- **Gradient-only jets** skip second derivatives, and lnΓ and ψ remember their last arguments.
 - **NUTS on flat vectors**, with U-turn checks that never form summed momenta and in-place momentum updates.
-
-Still behind Stan: stochastic volatility (1.4× per gradient: the scan's values cross between the compiled program
-and the general scan),
-the GP (1.35×: copies at the boundary of the dense linear algebra) and item response (1.25×). With chains in
-parallel Keanu also loses more than Stan to the allocator, as its remaining small allocations contend between
-threads (Stan runs chains as separate processes).
